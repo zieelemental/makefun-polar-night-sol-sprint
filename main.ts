@@ -46,6 +46,13 @@ const MAX_SLIPPAGE_BPS = 500;
 const MIN_TRADES = 8;
 const GUARDRAIL_BUY_BAR = 54;
 const GUARDRAIL_SELL_BAR = 66;
+// Bookkeeping limits (not strategy parameters): how much close history is retained,
+// the dust floor for rotation buys, and the shape of the guardrail round-trip.
+const HISTORY_CAP = 48; // closes kept per symbol; scoring needs at most LOOKBACK_SLOW + 1
+const MIN_BUY_NOTIONAL = 10_000_000n; // skip rotation-buy dust under $10 (6-decimal quote units)
+const GUARDRAIL_WINDOW = 6; // bars after GUARDRAIL_BUY_BAR in which the round-trip may start
+const GUARDRAIL_PICKS = 2; // unheld names used for the guardrail round-trip
+const GUARDRAIL_SLICE_DIVISOR = 20n; // each guardrail slice is equity / 20 = 5% of equity
 
 const closes = new Map<string, number[]>();
 const entryPrice = new Map<string, number>(); // average cost per unit, from position cost/qty
@@ -68,6 +75,21 @@ function score(symbol: string): number | null {
 const byScore = (a: { s: string; sc: number }, b: { s: string; sc: number }): number =>
   b.sc - a.sc || (a.s < b.s ? -1 : a.s > b.s ? 1 : 0);
 
+// Every order carries the same slippage bound; build them in one place so no call
+// site can drift from MAX_SLIPPAGE_BPS or mistype a field name.
+const buyOrder = (symbol: string, notional: bigint): BuyInput => ({
+  side: 'buy',
+  symbol,
+  notional_quote_units: notional,
+  max_slippage_bps: MAX_SLIPPAGE_BPS,
+});
+const sellOrder = (symbol: string, qty: bigint): SellInput => ({
+  side: 'sell',
+  symbol,
+  qty,
+  max_slippage_bps: MAX_SLIPPAGE_BPS,
+});
+
 await runBars({
   onBatch(state, batch) {
     const fresh = new Set<string>();
@@ -77,7 +99,7 @@ await runBars({
       fresh.add(bar.symbol);
       const c = closes.get(bar.symbol) ?? [];
       c.push(close);
-      if (c.length > 48) c.splice(0, c.length - 48);
+      if (c.length > HISTORY_CAP) c.splice(0, c.length - HISTORY_CAP);
       closes.set(bar.symbol, c);
     }
     for (const fill of batch.fills) if (fill.status === 'filled') filledTrades++;
@@ -113,8 +135,8 @@ await runBars({
         const room = state.weightRoom(symbol);
         if (slice > room) slice = room;
         if (slice > cash) slice = cash;
-        if (slice < minNotional || slice < 10_000_000n) continue; // skip dust under $10
-        orders.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        if (slice < minNotional || slice < MIN_BUY_NOTIONAL) continue; // skip dust under $10
+        orders.push(buyOrder(symbol, slice));
         cash -= slice;
         if (held === undefined) openSlots--;
       }
@@ -134,9 +156,7 @@ await runBars({
         const byCash = state.cash / BigInt(names.length);
         if (slice > byCash) slice = byCash;
         if (slice >= minNotional && slice > 0n) {
-          return names.map(
-            (symbol): BuyInput => ({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS }),
-          );
+          return names.map((symbol): BuyInput => buyOrder(symbol, slice));
         }
       }
       nextRotate = 0;
@@ -149,22 +169,22 @@ await runBars({
     }
 
     // Guardrail round-trip, only in a window too quiet to clear the trade minimum alone.
-    if (rel >= GUARDRAIL_BUY_BAR && rel < GUARDRAIL_BUY_BAR + 6 && guardrailHeld.size === 0 && filledTrades < MIN_TRADES) {
+    if (rel >= GUARDRAIL_BUY_BAR && rel < GUARDRAIL_BUY_BAR + GUARDRAIL_WINDOW && guardrailHeld.size === 0 && filledTrades < MIN_TRADES) {
       const picks = universe
         .filter((s) => !state.positions.has(s))
         .map((s) => ({ s, sc: score(s) ?? 0 }))
         .sort(byScore)
-        .slice(0, Math.min(2, caps.max_orders_per_bar, caps.max_open_positions - state.positions.size))
+        .slice(0, Math.min(GUARDRAIL_PICKS, caps.max_orders_per_bar, caps.max_open_positions - state.positions.size))
         .map((x) => x.s);
       const orders: BuyInput[] = [];
       let cash = state.cash;
       for (const symbol of picks) {
-        let slice = state.equity / 20n; // 5% of equity each
+        let slice = state.equity / GUARDRAIL_SLICE_DIVISOR; // 5% of equity each
         const room = state.weightRoom(symbol);
         if (slice > room) slice = room;
         if (slice > cash) slice = cash;
         if (slice < minNotional || slice <= 0n) break;
-        orders.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        orders.push(buyOrder(symbol, slice));
         guardrailHeld.add(symbol);
         cash -= slice;
       }
@@ -174,7 +194,7 @@ await runBars({
       const orders: SellInput[] = [];
       for (const symbol of guardrailHeld) {
         const held = state.positions.get(symbol);
-        if (held !== undefined) orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        if (held !== undefined) orders.push(sellOrder(symbol, held.qty));
       }
       guardrailHeld.clear();
       if (orders.length > 0) return orders;
@@ -192,7 +212,7 @@ await runBars({
         // value < cost * (1 - stop) is the same test, in quote units.
         const value = state.value(symbol, held.qty);
         if (Number(value) < Number(held.cost) * (1 - STOP_FRACTION)) {
-          stops.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+          stops.push(sellOrder(symbol, held.qty));
           stoppedOut.add(symbol);
         }
       }
@@ -217,7 +237,7 @@ await runBars({
 
     const sells: SellInput[] = [...state.positions]
       .filter(([symbol]) => !target.includes(symbol) && !guardrailHeld.has(symbol))
-      .map(([symbol, p]) => ({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }));
+      .map(([symbol, p]) => sellOrder(symbol, p.qty));
 
     if (sells.length > 0) {
       if (target.length > 0) queuedBuys = target; // proceeds land next bar; buys follow then
